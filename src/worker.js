@@ -552,16 +552,21 @@ async function handleCreateReport(req, user, env) {
 
   const fuelPrice = await resolveFuelPriceForVehicle(vehicleId, user, env);
 
-  const result = await env.DB.prepare(
+  // One batch (= one transaction): if a trip can't be stored, the report isn't
+  // created either. Otherwise the client got a 500, retried, hit the 409 and
+  // opened the empty report in place of the trips it had on screen.
+  const insertReport = env.DB.prepare(
     `INSERT INTO reports
      (user_id, vehicle_id, year, month, mode, employee_name, plate, employer, prev_speedo, end_speedo, trip_distance, route, purpose, fuel_price, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
   ).bind(user.id, vehicleId, year, month, mode, employee_name || null, plate || null, employer || null,
-         prev_speedo || 0, end_speedo || 0, trip_distance || 100, route || null, purpose || null, fuelPrice).run();
-  const reportId = result.meta.last_row_id;
-
-  if (Array.isArray(trips) && trips.length) await insertTrips(env, reportId, mode, trips, year, month);
-  return json({ id: reportId });
+         prev_speedo || 0, end_speedo || 0, trip_distance || 100, route || null, purpose || null, fuelPrice);
+  const tripStmts = Array.isArray(trips)
+    ? tripStatements(env, 'SELECT id FROM reports WHERE user_id = ? AND year = ? AND month = ? AND vehicle_id IS ?',
+                     [user.id, year, month, vehicleId], mode, trips, year, month)
+    : [];
+  const results = await env.DB.batch([insertReport, ...tripStmts]);
+  return json({ id: results[0].meta.last_row_id });
 }
 
 async function handleUpdateReport(id, req, user, env) {
@@ -591,17 +596,22 @@ async function handleUpdateReport(id, req, user, env) {
 
   // Re-snapshot the fuel price on save (a save reflects the price at that time).
   const fuelPrice = await resolveFuelPriceForVehicle(vehicleId, user, env);
-  await env.DB.prepare(
+  const stmts = [env.DB.prepare(
     `UPDATE reports SET vehicle_id=?, year=?, month=?, mode=?, employee_name=?, plate=?, employer=?,
      prev_speedo=?, end_speedo=?, trip_distance=?, route=?, purpose=?, fuel_price=?, updated_at=datetime('now')
      WHERE id = ?`
   ).bind(vehicleId, year, month, effectiveMode, employee_name || null, plate || null, employer || null,
-         prev_speedo || 0, end_speedo || 0, trip_distance || 100, route || null, purpose || null, fuelPrice, id).run();
+         prev_speedo || 0, end_speedo || 0, trip_distance || 100, route || null, purpose || null, fuelPrice, id)];
 
+  // The trips are replaced wholesale. The DELETE and the INSERTs must be one
+  // batch (= one transaction): run separately, a failing INSERT left the
+  // report with no trips at all — a same-day pair of detail trips hit the old
+  // UNIQUE(report_id, date) and wiped the whole month.
   if (Array.isArray(trips)) {
-    await env.DB.prepare('DELETE FROM trips WHERE report_id = ?').bind(id).run();
-    if (trips.length) await insertTrips(env, id, effectiveMode, trips, year, month);
+    stmts.push(env.DB.prepare('DELETE FROM trips WHERE report_id = ?').bind(id),
+               ...tripStatements(env, '?', [id], effectiveMode, trips, year, month));
   }
+  await env.DB.batch(stmts);
   // Tell the client how many trips were kept, so it can flag a silent drop.
   const saved = await env.DB.prepare('SELECT COUNT(*) AS n FROM trips WHERE report_id = ?').bind(id).first();
   return json({ ok: true, trip_count: saved ? saved.n : 0 });
@@ -620,22 +630,18 @@ function tripsInMonth(trips, mode, year, month) {
   });
 }
 
-async function insertTrips(env, reportId, mode, trips, year, month) {
-  trips = tripsInMonth(trips, mode, year, month);
-  if (!trips.length) return;
-  if (mode === 'detail') {
-    const stmts = trips.map(t => env.DB.prepare(
-      `INSERT INTO trips (report_id, date, route, km, plate, odom_start, odom_end, trip_type, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(reportId, t.date, t.route || null, t.km || null, t.plate || null,
-           t.odom_start || null, t.odom_end || null, t.trip_type || 'T', t.notes || null));
-    await env.DB.batch(stmts);
-  } else {
-    const stmts = trips.map(date =>
-      env.DB.prepare('INSERT INTO trips (report_id, date) VALUES (?, ?)').bind(reportId, date)
-    );
-    await env.DB.batch(stmts);
-  }
+// INSERT statements for a report's trips, for the caller to put in its own
+// batch. `ref` is the SQL that yields the report id (`?` or a subquery) and
+// `refArgs` its bindings. `?? null` keeps a genuine 0 (km, a new car's
+// odometer) that `|| null` turned into NULL.
+function tripStatements(env, ref, refArgs, mode, trips, year, month) {
+  return tripsInMonth(trips, mode, year, month).map(t => mode === 'detail'
+    ? env.DB.prepare(
+        `INSERT INTO trips (report_id, date, route, km, plate, odom_start, odom_end, trip_type, notes)
+         VALUES ((${ref}), ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(...refArgs, t.date, t.route || null, t.km ?? null, t.plate || null,
+             t.odom_start ?? null, t.odom_end ?? null, t.trip_type || 'T', t.notes || null)
+    : env.DB.prepare(`INSERT INTO trips (report_id, date) VALUES ((${ref}), ?)`).bind(...refArgs, t));
 }
 
 async function handleDeleteReport(id, user, env) {
