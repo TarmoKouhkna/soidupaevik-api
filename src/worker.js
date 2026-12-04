@@ -566,7 +566,9 @@ async function handleCreateReport(req, user, env) {
                      [user.id, year, month, vehicleId], mode, trips, year, month)
     : [];
   const results = await env.DB.batch([insertReport, ...tripStmts]);
-  return json({ id: results[0].meta.last_row_id });
+  const reportId = results[0].meta.last_row_id;
+  const row = await env.DB.prepare('SELECT updated_at FROM reports WHERE id = ?').bind(reportId).first();
+  return json({ id: reportId, updated_at: row ? row.updated_at : null });
 }
 
 async function handleUpdateReport(id, req, user, env) {
@@ -578,8 +580,16 @@ async function handleUpdateReport(id, req, user, env) {
   if (mode !== undefined && mode !== 'simple' && mode !== 'detail')
     return json({ error: 'Mode peab olema simple või detail' }, { status: 400 });
 
-  const owned = await env.DB.prepare('SELECT id, mode, vehicle_id FROM reports WHERE id = ? AND user_id = ?').bind(id, user.id).first();
+  const owned = await env.DB.prepare('SELECT id, mode, vehicle_id, updated_at FROM reports WHERE id = ? AND user_id = ?').bind(id, user.id).first();
   if (!owned) return json({ error: 'Aruannet ei leitud' }, { status: 404 });
+
+  // A save replaces the whole report, trips included. A second device (or an
+  // old tab) still holding an earlier copy would silently wipe whatever was
+  // saved since, so the client sends the updated_at it loaded and a mismatch
+  // is refused. Clients that don't send it (older frontends) are not checked.
+  if (body.base_updated_at != null && body.base_updated_at !== owned.updated_at)
+    return json({ error: 'Aruannet on vahepeal mujal muudetud', stale: true, updated_at: owned.updated_at },
+                { status: 409 });
 
   // Keep the existing vehicle_id when the client omits it (older frontends).
   const vehicleId = body.vehicle_id !== undefined ? body.vehicle_id : owned.vehicle_id;
@@ -612,9 +622,12 @@ async function handleUpdateReport(id, req, user, env) {
                ...tripStatements(env, '?', [id], effectiveMode, trips, year, month));
   }
   await env.DB.batch(stmts);
-  // Tell the client how many trips were kept, so it can flag a silent drop.
-  const saved = await env.DB.prepare('SELECT COUNT(*) AS n FROM trips WHERE report_id = ?').bind(id).first();
-  return json({ ok: true, trip_count: saved ? saved.n : 0 });
+  // Tell the client how many trips were kept, so it can flag a silent drop,
+  // and the new updated_at, which is the base of its next save.
+  const saved = await env.DB.prepare(
+    'SELECT updated_at, (SELECT COUNT(*) FROM trips WHERE report_id = ?) AS n FROM reports WHERE id = ?'
+  ).bind(id, id).first();
+  return json({ ok: true, trip_count: saved ? saved.n : 0, updated_at: saved ? saved.updated_at : null });
 }
 
 // A monthly report may only hold that month's trips. The client prunes dates
